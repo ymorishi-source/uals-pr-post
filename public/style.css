@@ -272,3 +272,19 @@ details.raw pre { white-space: pre-wrap; font-size: 12px; background: var(--md-s
 .switch.sm input::after { width: 12px; height: 12px; top: 4px; left: 4px; }
 .switch.sm input:checked::after { width: 18px; height: 18px; top: 1px; left: 1px; transform: translateX(16px); }
 @media (max-width: 760px) { .row.selectable { grid-template-columns: auto 1fr; } }
+
+/* 詳細調査 */
+.dlg-section h3 .spacer { flex: 1; }
+.spinner.xs { width: 12px; height: 12px; border-width: 2px; margin-right: 4px; }
+.chip.sm { height: 20px; padding: 0 6px; font-size: 11px; }
+table.facts { width: 100%; border-collapse: collapse; font-size: 13px; }
+table.facts th { text-align: left; font-weight: 500; color: var(--md-on-surface-variant); white-space: nowrap; padding: 6px 12px 6px 0; vertical-align: top; width: 7em; }
+table.facts td { padding: 6px 0; border-bottom: 1px solid var(--md-surface-container-high); }
+table.facts th { border-bottom: 1px solid var(--md-surface-container-high); }
+table.facts td .ico { margin-right: 4px; vertical-align: -3px; }
+table.facts .quote { font-size: 12px; color: var(--md-on-surface-variant); margin-top: 2px; overflow-wrap: anywhere; }
+.okc { color: var(--md-success); }
+.warnc { color: var(--md-error, #b3261e); }
+.warnline { display: flex; gap: 6px; align-items: flex-start; font-size: 13px; color: var(--md-on-error-container); background: var(--md-error-container); border-radius: var(--radius-s); padding: 6px 10px; margin: 0 0 6px; }
+.warnline .ico { margin-top: 1px; }
+ul.srclist { margin: 4px 0 8px; padding-left: 18px; font-size: 12px; overflow-wrap: anywhere; }

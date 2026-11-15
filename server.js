@@ -6,6 +6,7 @@ const path = require('path');
 const { db, save, newId, deleteSnapshot, DATA_DIR } = require('./lib/db');
 const crawler = require('./lib/crawler');
 const ai = require('./lib/ai');
+const research = require('./lib/research');
 const { xLength } = require('./lib/text');
 const seed = require('./lib/seed');
 
@@ -44,6 +45,8 @@ function publicSettings() {
   s.apiKeyMasked = key ? key.slice(0, 7) + '…' + key.slice(-4) : '';
   s.apiKeySource = db.settings.openaiApiKey ? 'settings' : (process.env.OPENAI_API_KEY ? 'env' : '');
   s.model = ai.model();
+  s.researchModelEffective = ai.researchModel();
+  s.researchEffortEffective = ai.researchEffort();
   s.defaultPostStyle = ai.styleGuide();
   s.categories = ai.CATEGORIES;
   s.dataDir = DATA_DIR;
@@ -54,7 +57,7 @@ function publicSettings() {
 app.get('/api/state', (req, res) => {
   res.json({
     societies: db.societies, items: db.items, runs: db.runs.slice(0, 30),
-    currentRun: crawler.getCurrentRun(), settings: publicSettings(), aiAvailable: ai.available(), now: new Date().toISOString(),
+    currentRun: crawler.getCurrentRun(), settings: publicSettings(), aiAvailable: ai.available(), research: research.stats(), now: new Date().toISOString(),
   });
 });
 
@@ -132,6 +135,9 @@ app.post('/api/items/bulk', (req, res) => {
       if (status === 'posted') it.postedAt = it.postedAt || it.updatedAt; else it.postedAt = null;
       n++;
     }
+  } else if (action === 'research') {
+    if (!ai.available()) return res.status(400).json({ error: 'OpenAI API キーが設定されていません' });
+    for (const id of ids) if (research.enqueue(id)) n++;
   } else return res.status(400).json({ error: '不正な操作です' });
   save(); res.json({ ok: true, count: n });
 });
@@ -155,6 +161,14 @@ app.delete('/api/items/:id', (req, res) => {
   if (i < 0) return res.status(404).json({ error: 'not found' });
   db.items.splice(i, 1); save(); res.json({ ok: true });
 });
+// 詳細調査をやり直す（完了を待たずに返す。進み具合は item.research.status）
+app.post('/api/items/:id/research', (req, res) => {
+  const it = db.items.find(x => x.id === req.params.id);
+  if (!it) return res.status(404).json({ error: 'not found' });
+  if (!ai.available()) return res.status(400).json({ error: 'OpenAI API キーが設定されていません' });
+  research.enqueue(it.id);
+  res.json(it);
+});
 app.post('/api/items/:id/draft', async (req, res) => {
   const it = db.items.find(x => x.id === req.params.id);
   if (!it) return res.status(404).json({ error: 'not found' });
@@ -163,7 +177,7 @@ app.post('/api/items/:id/draft', async (req, res) => {
     const text = await ai.draftPost({ item: it, society: s });
     it.draft = text; it.draftAt = new Date().toISOString(); it.updatedAt = it.draftAt;
     if (it.status === 'new' || it.status === 'accepted') it.status = 'drafted';
-    save(); res.json({ item: it, length: xLength(text) });
+    save(); res.json({ item: it, length: xLength(text), warnings: research.checkDraft(it, text) });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 app.post('/api/items/:id/news-draft', async (req, res) => {
@@ -194,7 +208,7 @@ app.get('/api/items.csv', (req, res) => {
 app.get('/api/settings', (req, res) => res.json(publicSettings()));
 app.put('/api/settings', (req, res) => {
   const b = req.body || {};
-  for (const k of ['openaiModel', 'postStyle', 'hashtags', 'maxChars', 'autoCrawlEnabled', 'autoCrawlHour', 'editors', 'xAccount']) if (k in b) db.settings[k] = b[k];
+  for (const k of ['openaiModel', 'researchModel', 'researchEffort', 'postStyle', 'hashtags', 'maxChars', 'autoCrawlEnabled', 'autoCrawlHour', 'editors', 'xAccount']) if (k in b) db.settings[k] = b[k];
   if ('openaiApiKey' in b) {
     if (b.openaiApiKey === '') delete db.settings.openaiApiKey;
     else if (b.openaiApiKey) db.settings.openaiApiKey = String(b.openaiApiKey).trim();
@@ -218,6 +232,9 @@ setInterval(() => {
 }, 60 * 1000);
 
 app.use((err, req, res, next) => { console.error(err); res.status(500).json({ error: err.message }); });
+
+// 前回の停止で中断した詳細調査を再開
+research.resumePending();
 
 app.listen(PORT, () => {
   console.log(`言語系学会連合 広報支援アプリ: http://localhost:${PORT}`);

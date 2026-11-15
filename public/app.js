@@ -39,6 +39,30 @@ async function loadState() {
   S = await api('GET', '/api/state');
   updateBadge();
   if (S.currentRun && !S.currentRun.finishedAt) startPolling();
+  ensureResearchPolling();
+}
+// 詳細調査が進行中の間は数秒ごとに状態を取り直して表示を更新する
+const researchBusy = (i) => i.research && (i.research.status === 'pending' || i.research.status === 'running');
+let researchTimer = null;
+function ensureResearchPolling() {
+  if (researchTimer || !S.items.some(researchBusy)) return;
+  researchTimer = setInterval(async () => {
+    try {
+      const before = new Map(S.items.map(i => [i.id, i.research?.status]));
+      const st = await api('GET', '/api/state');
+      const keepRun = S.currentRun;
+      S = st; if (keepRun && pollTimer) S.currentRun = keepRun;
+      updateBadge();
+      const changed = S.items.some(i => before.get(i.id) !== i.research?.status);
+      if (changed) {
+        const dlg = $('#dialog');
+        if (dlg.open && dlg.dataset.item) refreshResearchSection(dlg.dataset.item);
+        else if (!dlg.open && /^#\/items/.test(location.hash)) renderItemList();
+        else if (!dlg.open && (location.hash === '' || /^#\/?(dashboard)?$/.test(location.hash))) route();
+      }
+      if (!S.items.some(researchBusy)) { clearInterval(researchTimer); researchTimer = null; }
+    } catch { /* 一時的な失敗は無視 */ }
+  }, 4000);
 }
 function updateBadge() {
   const n = S.items.filter(i => i.status === 'new').length;
@@ -57,7 +81,7 @@ async function guard(fn, okMsg) {
 
 // ---------- Dialog ----------
 function openDialog(html) {
-  const d = $('#dialog'); d.innerHTML = html; if (!d.open) d.showModal(); d.scrollTop = 0;
+  const d = $('#dialog'); d.innerHTML = html; delete d.dataset.item; if (!d.open) d.showModal(); d.scrollTop = 0;
   $$('[data-close]', d).forEach(b => b.onclick = () => d.close());
   return d;
 }
@@ -151,8 +175,8 @@ function renderCrawlCard() {
       <button class="btn filled" id="btn-crawl" ${running ? 'disabled' : ''}><span class="ico">${running ? 'hourglass_top' : 'play_arrow'}</span>${running ? '巡回中…' : '全学会を巡回する'}</button>
       ${!S.aiAvailable ? '<span class="chip warn"><span class="ico">key_off</span>AI 未設定：差分のみ記録</span>' : ''}
     </div>
-    ${run ? `<div class="progress ${running && !run.done ? 'indeterminate' : ''}"><div style="width:${run.total ? Math.round(run.done / run.total * 100) : 0}%"></div></div>
-      <div class="small muted">${running ? `${run.done} / ${run.total} 学会` : `完了 ${fmtDate(run.finishedAt)}：新着 ${run.newItems || 0} 件`}</div>
+    ${run ? `<div class="progress ${running && (!run.done || run.phase === 'research') ? 'indeterminate' : ''}"><div style="width:${run.total ? Math.round(run.done / run.total * 100) : 0}%"></div></div>
+      <div class="small muted">${running ? (run.phase === 'research' ? `詳細調査中（告知ページを精読・検証）${run.researchDone || 0} / ${run.researchTotal} 件` : `${run.done} / ${run.total} 学会`) : `完了 ${fmtDate(run.finishedAt)}：新着 ${run.newItems || 0} 件`}</div>
       <div class="runlog">${results.map(r => `<span class="dot ${r.status.split('+')[0].replace('-noitems', '')}"></span><span>${esc(r.name)}</span><span class="muted">${runStatusLabel(r)}</span>`).join('')}</div>` : ''}
   </div>`;
   const b = $('#btn-crawl'); if (b) b.onclick = () => startCrawl();
@@ -194,6 +218,7 @@ function renderItems() {
       <button class="btn sm" data-bulk="status:posted"><span class="ico">check</span>投稿済みにする</button>
       <button class="btn sm" data-bulk="status:rejected"><span class="ico">thumb_down</span>見送り</button>
       <button class="btn sm" data-bulk="status:new"><span class="ico">undo</span>新着に戻す</button>
+      <button class="btn sm" data-bulk="research" ${S.aiAvailable ? '' : 'disabled'} title="詳細ページまで読み込んで日時・会場などを調べ直す"><span class="ico">manage_search</span>詳細調査</button>
       <button class="btn sm danger" data-bulk="delete"><span class="ico">delete</span>削除</button>
     </div>
     <p class="small muted" style="margin:0 0 8px">各行左のチェックで複数選択し、まとめて削除・状態変更ができます。X で配信済みのものは「投稿済みにする」か「削除」で整理してください。</p>
@@ -213,7 +238,7 @@ function updateBulkbar() {
   const bar = $('#bulkbar'); if (!bar) return;
   const n = [...sel].filter(id => S.items.some(i => i.id === id)).length;
   bar.classList.toggle('active', n > 0);
-  $$('[data-bulk]', bar).forEach(b => b.disabled = n === 0);
+  $$('[data-bulk]', bar).forEach(b => b.disabled = n === 0 || (b.dataset.bulk === 'research' && !S.aiAvailable));
   $('#sel-count').textContent = n ? `${n} 件を選択中` : '未選択';
   const all = $('#sel-all'); all.checked = lastVisible.length > 0 && lastVisible.every(id => sel.has(id));
 }
@@ -222,6 +247,13 @@ async function bulkAction(spec) {
   if (!ids.length) return;
   const [action, status] = spec.split(':');
   if (action === 'delete' && !confirm(`選択した ${ids.length} 件を削除します。元に戻せません。よろしいですか？`)) return;
+  if (action === 'research') {
+    return guard(async () => {
+      const r = await api('POST', '/api/items/bulk', { ids, action });
+      sel.clear(); await loadState(); renderItems();
+      snack(`${r.count} 件の詳細調査を開始しました（1 件 1〜2 分ほどかかります）`);
+    });
+  }
   await guard(async () => {
     const r = await api('POST', '/api/items/bulk', { ids, action, status });
     sel.clear(); await loadState(); renderItems();
@@ -249,12 +281,20 @@ function itemRow(i, selectable = false) {
   return `<div class="row ${selectable ? 'selectable' : ''} ${sel.has(i.id) ? 'selected' : ''}" data-item="${i.id}">
     ${selectable ? `<label class="selcell"><input type="checkbox" class="selbox" data-sel="${i.id}" ${sel.has(i.id) ? 'checked' : ''}></label>` : ''}
     <div>
-      <div class="meta"><b>${esc(s.name)}</b><span class="chip">${esc(i.category || 'その他')}</span><span class="ico sm" title="取得元: ${i.source}">${src}</span>${i.eventDate ? `<span><span class="ico sm">event</span>${esc(i.eventDate)}</span>` : ''}${i.editor ? `<span><span class="ico sm">person</span>${esc(i.editor)}</span>` : ''}</div>
+      <div class="meta"><b>${esc(s.name)}</b><span class="chip">${esc(i.category || 'その他')}</span><span class="ico sm" title="取得元: ${i.source}">${src}</span>${researchChip(i)}${i.eventDate ? `<span><span class="ico sm">event</span>${esc(i.eventDate)}</span>` : ''}${i.editor ? `<span><span class="ico sm">person</span>${esc(i.editor)}</span>` : ''}</div>
       <div class="title">${esc(i.title)}</div>
       <div class="summary">${esc(i.summary)}</div>
     </div>
     <div class="right"><span class="chip st-${i.status}">${STATUS_LABEL[i.status]}</span><span>検知 ${fmtDay(i.foundAt)}</span>${i.status === 'posted' && i.postedUrl ? `<a href="${esc(i.postedUrl)}" target="_blank" rel="noopener" onclick="event.stopPropagation()"><span class="ico sm">open_in_new</span>X の投稿</a>` : (i.draft ? `<span><span class="ico sm">chat</span>${xLength(i.draft)}/${S.settings.maxChars || 280}</span>` : '')}</div>
   </div>`;
+}
+function researchChip(i) {
+  const r = i.research;
+  if (!r) return '';
+  if (researchBusy(i)) return '<span class="chip"><span class="spinner xs"></span>詳細調査中</span>';
+  if (r.status === 'error') return `<span class="chip warn" title="${esc(r.error || '')}"><span class="ico sm">error</span>調査エラー</span>`;
+  if (r.status === 'done') return r.warnCount ? `<span class="chip warn" title="詳細調査で要確認の点があります"><span class="ico sm">warning</span>要確認 ${r.warnCount}</span>` : '<span class="chip ok" title="詳細ページまで確認済み"><span class="ico sm">verified</span>調査済み</span>';
+  return '';
 }
 function bindItemRows() { $$('[data-item]').forEach(r => r.onclick = (e) => { if (e.target.closest('.selcell')) return; openItem(r.dataset.item); }); }
 
@@ -279,6 +319,7 @@ function openItem(id) {
         <div class="field"><label>担当（編集委員）</label><input id="d-editor" list="editors" value="${esc(it.editor || '')}"><datalist id="editors">${editors.map(e => `<option value="${esc(e)}">`).join('')}</datalist></div>
         <div class="field"><label>メモ（投稿文に反映したい補足など）</label><input id="d-notes" value="${esc(it.notes || '')}"></div>
       </div>
+      <div class="dlg-section" id="d-research">${researchSection(it)}</div>
       <div class="chips" style="margin:4px 0 8px">
         <span class="small muted">判断：</span>
         <button class="btn tonal sm" data-set-status="accepted"><span class="ico">thumb_up</span>採用</button>
@@ -290,6 +331,7 @@ function openItem(id) {
         <h3><span class="ico">chat</span>X 投稿文</h3>
         <div class="field" style="margin-bottom:6px"><textarea id="d-draft" placeholder="「AI で生成」を押すか、ここに直接入力してください">${esc(it.draft || '')}</textarea></div>
         <div class="counter" id="d-counter"></div>
+        <div id="d-draft-warn"></div>
         <div class="chips">
           <button class="btn filled sm" id="d-gen" ${S.aiAvailable ? '' : 'disabled title="API キー未設定"'}><span class="ico">auto_awesome</span>AI で生成</button>
           <button class="btn sm" id="d-copy"><span class="ico">content_copy</span>コピー</button>
@@ -321,6 +363,8 @@ function openItem(id) {
       <button class="btn filled" id="d-save"><span class="ico">save</span>保存</button>
     </div>`);
 
+  d.dataset.item = id;
+  bindResearchSection(d, id);
   const collect = () => ({
     title: $('#d-title', d).value.trim(), url: $('#d-url', d).value.trim() || null, eventDate: $('#d-event', d).value.trim() || null,
     category: $('#d-cat', d).value, summary: $('#d-summary', d).value, editor: $('#d-editor', d).value.trim(), notes: $('#d-notes', d).value,
@@ -330,6 +374,7 @@ function openItem(id) {
   const saveItem = async (extra = {}) => { const u = await api('PUT', `/api/items/${id}`, { ...collect(), ...extra }); apply(u); return u; };
   const updateCounter = () => { const n = xLength($('#d-draft', d).value); const c = $('#d-counter', d); c.textContent = `${n} / ${limit}`; c.classList.toggle('over', n > limit); };
   $('#d-draft', d).oninput = updateCounter; updateCounter();
+  for (const sel of ['#d-title', '#d-url', '#d-event', '#d-summary', '#d-cat']) $(sel, d).addEventListener('input', (e) => { e.target.dataset.touched = '1'; });
 
   $$('[data-set-status]', d).forEach(b => b.onclick = () => guard(async () => { await saveItem({ status: b.dataset.setStatus }); closeDialog(); route(); }, `「${STATUS_LABEL[b.dataset.setStatus]}」にしました`));
   $('#d-save', d).onclick = () => guard(async () => { await saveItem(); closeDialog(); route(); }, '保存しました');
@@ -343,6 +388,7 @@ function openItem(id) {
       await saveItem();
       const r = await api('POST', `/api/items/${id}/draft`);
       apply(r.item); $('#d-draft', d).value = r.item.draft; updateCounter();
+      $('#d-draft-warn', d).innerHTML = (r.warnings || []).map(w => `<div class="warnline"><span class="ico sm">warning</span>${esc(w)}</div>`).join('');
       $('#d-status', d).className = `chip st-${r.item.status}`; $('#d-status', d).textContent = STATUS_LABEL[r.item.status];
     } finally { b.disabled = false; b.innerHTML = '<span class="ico">auto_awesome</span>AI で生成'; }
   }, '投稿文を生成しました。内容を確認・修正してください');
@@ -360,6 +406,59 @@ function openItem(id) {
     window.open('https://x.com/intent/post?text=' + encodeURIComponent(text), '_blank', 'noopener,width=600,height=700');
   });
   $('#d-posted', d).onclick = () => guard(async () => { await saveItem({ status: 'posted' }); closeDialog(); route(); }, '投稿済みとして記録しました');
+}
+// ---------- 詳細調査の結果 ----------
+const FACT_LABELS = [['eventStart', '開催日'], ['eventEnd', '最終日'], ['timeText', '時間'], ['venue', '会場'], ['format', '形式'], ['deadline', '締切'], ['deadlineText', '締切の対象'], ['theme', 'テーマ'], ['speakers', '講師・登壇者'], ['fee', '参加費'], ['registration', '申込']];
+const WD = '日月火水木金土';
+function jpDay(iso) { const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso || ''); if (!m) return iso; const d = new Date(Date.UTC(+m[1], +m[2] - 1, +m[3])); return `${+m[1]}年${+m[2]}月${+m[3]}日（${WD[d.getUTCDay()]}）`; }
+function researchSection(it) {
+  const r = it.research, det = it.details;
+  const head = (extra = '') => `<h3><span class="ico">manage_search</span>詳細調査の結果 ${extra}<span class="spacer"></span>${S.aiAvailable ? `<button class="btn sm" id="d-research-btn" ${researchBusy(it) ? 'disabled' : ''}><span class="ico">refresh</span>${det ? '再調査' : '詳細調査する'}</button>` : ''}</h3>`;
+  if (researchBusy(it)) return head() + `<div class="small"><span class="spinner"></span>${r.status === 'running' ? '告知ページ・関連ページ（PDF 含む）を読み込み、日時・会場などを抽出して検証しています…（1〜2 分）' : '調査の順番待ちです…'}</div>`;
+  if (r?.status === 'error') return head() + `<div class="warnline"><span class="ico sm">error</span>詳細調査に失敗しました：${esc(r.error || '')}</div>`;
+  if (!det) return head() + `<div class="small muted">まだ詳細調査をしていません。${S.aiAvailable ? '「詳細調査する」を押すと、詳細ページまで読み込んで日時・会場などを根拠つきで確認します。' : ''}</div>`;
+  const facts = det.facts || {};
+  const srcByIdx = Object.fromEntries((det.sources || []).filter(x => x.index).map(x => [x.index, x]));
+  const rows = FACT_LABELS.filter(([k]) => facts[k]?.value).map(([k, label]) => {
+    const f = facts[k];
+    const val = /^(eventStart|eventEnd|deadline)$/.test(k) ? jpDay(f.value) : f.value;
+    const src = srcByIdx[f.source];
+    const ok = f.status === 'ok';
+    return `<tr class="${ok ? '' : 'warn'}"><th>${esc(label)}</th><td><span class="ico sm ${ok ? 'okc' : 'warnc'}" title="${ok ? '資料の原文で確認済み' : '要確認'}">${ok ? 'check_circle' : 'warning'}</span>${esc(val)}${f.verdict === 'corrected' ? ' <span class="chip sm">検証で修正</span>' : ''}
+      ${f.quote ? `<div class="quote">「${esc(f.quote)}」${src ? `<span class="muted">— 資料${src.index}${src.url ? ` <a href="${esc(src.url)}" target="_blank" rel="noopener">${esc(host(src.url))}</a>` : ''}</span>` : ''}</div>` : ''}</td></tr>`;
+  }).join('');
+  const warns = (det.warnings || []).filter(w => w.level === 'warn');
+  const infos = (det.warnings || []).filter(w => w.level !== 'warn');
+  return head(`<span class="small muted" style="font-weight:400">${fmtDate(det.at)}・${esc(det.model || '')}</span>`) + `
+    ${r?.note ? `<div class="small muted" style="margin-bottom:6px">${esc(r.note)}</div>` : ''}
+    ${warns.map(w => `<div class="warnline"><span class="ico sm">warning</span>${esc(w.message)}</div>`).join('')}
+    ${rows ? `<table class="facts">${rows}</table>` : '<div class="small muted">資料から日時・会場などを確認できませんでした。</div>'}
+    ${det.verifyOverall ? `<div class="small muted" style="margin-top:6px">検証の所見：${esc(det.verifyOverall)}</div>` : ''}
+    <details class="raw"><summary>参照した資料 ${(det.sources || []).filter(x => x.kind !== 'error').length} 件${infos.length ? `・補足 ${infos.length} 件` : ''}</summary>
+      <ul class="srclist">${(det.sources || []).map(x => `<li>${x.kind === 'error' ? '<span class="ico sm warnc">link_off</span>' : `資料${x.index}`} ${esc(x.label)}${x.kind === 'pdf' ? '（PDF）' : ''}${x.url ? ` <a href="${esc(x.url)}" target="_blank" rel="noopener">${esc(x.url)}</a>` : ''}${x.error ? ` <span class="muted">${esc(x.error)}</span>` : ''}</li>`).join('')}</ul>
+      ${infos.map(w => `<div class="small muted">・${esc(w.message)}</div>`).join('')}
+    </details>`;
+}
+function bindResearchSection(d, id) {
+  const b = $('#d-research-btn', d);
+  if (b) b.onclick = () => guard(async () => {
+    const dirty = $('#d-title', d) ? { title: $('#d-title', d).value.trim(), url: $('#d-url', d).value.trim() || null } : {};
+    await api('PUT', `/api/items/${id}`, dirty);
+    const it = await api('POST', `/api/items/${id}/research`);
+    const i = S.items.findIndex(x => x.id === id); if (i >= 0) S.items[i] = it;
+    refreshResearchSection(id); ensureResearchPolling();
+  }, '詳細調査を開始しました');
+}
+function refreshResearchSection(id) {
+  const d = $('#dialog'); const it = S.items.find(x => x.id === id); const sec = $('#d-research', d);
+  if (!it || !sec) return;
+  sec.innerHTML = researchSection(it); bindResearchSection(d, id);
+  // 調査が終わったら、未編集の欄だけ最新の値に差し替える
+  if (!researchBusy(it) && it.research?.status === 'done' && !it.research.note) {
+    for (const [sel, k] of [['#d-title', 'title'], ['#d-url', 'url'], ['#d-event', 'eventDate'], ['#d-summary', 'summary'], ['#d-cat', 'category']]) {
+      const el = $(sel, d); if (el && el.dataset.touched !== '1') el.value = it[k] || '';
+    }
+  }
 }
 async function copyText(t) {
   if (!t) return snack('コピーする内容がありません', true);
@@ -506,6 +605,10 @@ function renderSettings() {
         <div class="field"><label>API キー ${st.apiKeyMasked ? `<span class="chip ok">設定済み ${esc(st.apiKeyMasked)}${st.apiKeySource === 'env' ? '（.env）' : ''}</span>` : '<span class="chip warn">未設定</span>'}</label>
           <input id="st-key" type="password" placeholder="${st.apiKeyMasked ? '変更する場合のみ入力' : 'sk-...'}" autocomplete="off"><span class="help">このサーバーの data/db.json に保存されます（他の人には見えないよう、公開サーバーではパスワード保護を）。</span></div>
         <div class="field"><label>モデル</label><input id="st-model" value="${esc(st.openaiModel || '')}" placeholder="${esc(st.model)}"><span class="help">空欄なら ${esc(st.model)}。コスト重視なら gpt-5-mini / gpt-4.1-mini、精度重視なら gpt-5 など。</span></div>
+        <div class="fields-2">
+          <div class="field"><label>詳細調査のモデル</label><input id="st-rmodel" value="${esc(st.researchModel || '')}" placeholder="${esc(st.model)}"><span class="help">告知ページの精読・検証に使うモデル。空欄なら上と同じ。精度を上げたいときは gpt-5 など上位モデルを。</span></div>
+          <div class="field"><label>詳細調査の推論量</label><select id="st-reffort">${['low', 'medium', 'high'].map(v => `<option value="${v}" ${(st.researchEffort || 'medium') === v ? 'selected' : ''}>${{ low: 'low（速い）', medium: 'medium（標準）', high: 'high（慎重・遅い）' }[v]}</option>`).join('')}</select><span class="help">gpt-5 系・o 系のモデルで有効。</span></div>
+        </div>
         <div class="chips"><button class="btn filled" id="st-save-ai"><span class="ico">save</span>保存</button><button class="btn outlined" id="st-test"><span class="ico">network_check</span>接続テスト</button>${st.apiKeySource === 'settings' ? '<button class="btn danger" id="st-clear">キーを削除</button>' : ''}</div>
         <div id="st-test-result" class="small" style="margin-top:8px"></div>
       </div>
@@ -529,7 +632,7 @@ function renderSettings() {
     </div>`;
   const after = async (msg) => { await loadState(); renderSettings(); snack(msg); };
   $('#st-save-ai').onclick = () => guard(async () => {
-    const body = { openaiModel: $('#st-model').value.trim() };
+    const body = { openaiModel: $('#st-model').value.trim(), researchModel: $('#st-rmodel').value.trim(), researchEffort: $('#st-reffort').value };
     const k = $('#st-key').value.trim(); if (k) body.openaiApiKey = k;
     await api('PUT', '/api/settings', body); await after('保存しました');
   });
